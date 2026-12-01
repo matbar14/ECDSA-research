@@ -171,7 +171,17 @@ Result solve(Secp256K1 &curve, uint64_t start, uint64_t width,
       return Result{};
     }
   }
-  const uint64_t jump_max = uint64_t{1} << (width == 0 ? 1 : (63 - __builtin_clzll(width)) / 2);
+  // Jump-set scale: jump_max = KANGAROO_JUMP_SCALE * 2^(bits/2). The
+  // default 1.0 gives uniform jumps on [1, 2^(bits/2)] (mean jump
+  // sqrt(W)/2); KANGAROO_JUMP_SCALE lets experiments sweep the mean jump
+  // against the vOW constant without recompiling.
+  double jump_scale = 1.0;
+  if (const char *js = getenv("KANGAROO_JUMP_SCALE")) {
+    try { jump_scale = std::stod(js); } catch (const std::exception &) {}
+  }
+  const uint64_t root_jump = width == 0 ? 1 : uint64_t{1} << ((63 - __builtin_clzll(width)) / 2);
+  const uint64_t jump_max = std::max<uint64_t>(
+      1, (uint64_t)(jump_scale * root_jump));
   std::vector<uint64_t> jumps(jump_count);
   std::vector<Point> jump_points;
   jump_points.reserve(jump_count);
@@ -441,6 +451,12 @@ int main(int argc, char **argv) {
   // read-only (GTable etc.) and safe to share.
   Secp256K1 curve; curve.Init();
   auto worker = [&](unsigned worker_id) {
+    // Per-thread diagnostics: this worker's steps and trials, logged at
+    // exit under KANGAROO_DEBUG. With the shared-curve fix a zero-step
+    // worker should never appear; the line makes any future imbalance
+    // (work distribution, per-thread bail-out) immediately visible.
+    uint64_t worker_steps = 0;
+    unsigned worker_trials = 0;
     if (worker_id == 0) {
       Int a; a.SetInt64(start + 7); Point pa = curve.ComputePublicKey(&a);
       Int b; b.SetInt64(start); Point pb = curve.ComputePublicKey(&b);
@@ -468,18 +484,25 @@ int main(int argc, char **argv) {
       total_steps.fetch_add(r.steps); total_records.fetch_add(r.records);
       total_cross_collisions.fetch_add(r.cross_collisions);
       total_orbit_candidates.fetch_add(r.orbit_candidates);
+      worker_steps += r.steps;
+      ++worker_trials;
+    }
+    if (getenv("KANGAROO_DEBUG")) {
+      std::printf("[worker %u] trials=%u steps=%llu\n", worker_id,
+                  worker_trials, (unsigned long long)worker_steps);
     }
   };
   auto t0 = std::chrono::steady_clock::now();
   std::vector<std::thread> pool; for (unsigned i = 0; i < threads; ++i) pool.emplace_back(worker, i);
   for (auto &thread : pool) thread.join();
   double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  std::printf("mode: %s\nwidth bits: %u\ntrials: %u\nthreads: %u\n"
+  std::printf("mode: %s\nseed: 0x%llx\nwidth bits: %u\ntrials: %u\nthreads: %u\n"
               "solved: %u/%u\nmean steps: %.2f\nmean steps/sqrt(W): %.4f\n"
               "mean DP records: %.2f\nmean cross collisions: %.2f\n"
               "mean orbit candidate checks: %.2f\nwall seconds: %.6f\n"
               "steps/second: %.2f\n",
               glv_mode ? "glv-orbit-cpp" : "exact-negation-aware-cpp",
+              (unsigned long long)seed,
               bits, trials, threads, solved.load(), trials,
               trials ? double(total_steps.load()) / trials : 0.0,
               trials ? double(total_steps.load()) / trials / (uint64_t{1} << (bits / 2)) : 0.0,
