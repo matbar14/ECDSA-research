@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <getopt.h>
 #include <limits>
 #include <random>
@@ -365,6 +366,15 @@ Result solve(Secp256K1 &curve, uint64_t start, uint64_t width,
       uint64_t &distance = kind == 0 ? tame_dist : wild_dist;
       uint64_t found = visit(point, kind, distance);
       if (found != 0) {
+        if (getenv("KANGAROO_DEBUG")) {
+          printf("DEBUG collide kind=%d tame_dist=%llu wild_dist=%llu "
+                 "rel_target=%llu width=%llu steps=%llu records=%zu\n",
+                 kind, (unsigned long long)tame_dist,
+                 (unsigned long long)wild_dist,
+                 (unsigned long long)(target_scalar - start),
+                 (unsigned long long)width,
+                 (unsigned long long)result.steps, records.size());
+        }
         result.found = true; result.scalar = found;
         result.records = records.size(); return result;
       }
@@ -422,8 +432,15 @@ int main(int argc, char **argv) {
   std::atomic<unsigned> next{0}; std::atomic<unsigned> solved{0};
   std::atomic<uint64_t> total_steps{0}, total_records{0};
   std::atomic<uint64_t> total_cross_collisions{0}, total_orbit_candidates{0};
+  // One curve, initialized BEFORE the pool starts: Int::SetupField /
+  // Int::InitK1 write process-global moduli and Montgomery constants, so
+  // concurrent Init() calls from 16 threads are a data race on shared
+  // static state (observed as rare 0/N runs with steps=0.00: a torn
+  // constant makes glv_transition_check fail and every solve return an
+  // empty Result). After the single-threaded Init the curve object is
+  // read-only (GTable etc.) and safe to share.
+  Secp256K1 curve; curve.Init();
   auto worker = [&](unsigned worker_id) {
-    Secp256K1 curve; curve.Init();
     if (worker_id == 0) {
       Int a; a.SetInt64(start + 7); Point pa = curve.ComputePublicKey(&a);
       Int b; b.SetInt64(start); Point pb = curve.ComputePublicKey(&b);
@@ -441,6 +458,13 @@ int main(int argc, char **argv) {
       Result r = solve(curve, start, width, target, dp_bits, jumps,
                        rng(), step_factor, glv_mode);
       if (r.found && r.scalar == target) solved.fetch_add(1);
+      if (r.steps == 0) {
+        // Diagnostic hook: a zero-step result means solve bailed out
+        // early (self-check failure), never a legitimate search.
+        std::fprintf(stderr,
+                     "[W] trial %u returned zero steps (init race or "
+                     "self-check failure)\n", trial);
+      }
       total_steps.fetch_add(r.steps); total_records.fetch_add(r.records);
       total_cross_collisions.fetch_add(r.cross_collisions);
       total_orbit_candidates.fetch_add(r.orbit_candidates);
