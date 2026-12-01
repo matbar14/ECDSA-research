@@ -1,6 +1,8 @@
 # --- build artifacts ---
 keyhunt/eng_bsgs
 keyhunt/kangaroo_benchmark
+keyhunt/test_diff_walk
+keyhunt/bench_glv_row
 
 # --- regenerable representative tables (deterministic: make_mirror_representatives_file) ---
 tables/representatives_mirror_*.txt

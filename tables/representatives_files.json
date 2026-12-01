@@ -93,6 +93,17 @@
       "generation seconds": 6.601,
       "sample canonical checks": 4012,
       "construction date": "2026-10-29"
+    },
+    {
+      "kind": "expanded (3 rows per head, merge-mode input)",
+      "heads": 4000000,
+      "rows": 12000000,
+      "file": "representatives_expanded_H4000000.txt",
+      "file bytes": 570348298,
+      "sha256": "6ce07471b73d3ee8eeb84a49d6ba0e15bebb99d8b9a19cce8b5e4e332e1ef65b",
+      "generation seconds": 12.944,
+      "sample canonical checks": 4012,
+      "construction date": "2026-12-01"
     }
   ]
 }

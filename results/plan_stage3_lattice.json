@@ -1,0 +1,21 @@
+{
+ "date": "2026-12-01",
+ "lambda_sq_plus_lambda_plus_1_mod_n": true,
+ "beta_sq_plus_beta_plus_1_mod_p": true,
+ "beta_cubed_one_mod_p": true,
+ "canonical_representatives_ok": "40/40",
+ "lll_basis": [
+  [
+   64502973549206556628585045361533709077,
+   -303414439467246543595250775667605759171
+  ],
+  [
+   367917413016453100223835821029139468248,
+   64502973549206556628585045361533709077
+  ]
+ ],
+ "lll_min_norm_sqrt": 310195028448092729432332130933992658737,
+ "sqrt_n": 340282366920938463463374607431768211455,
+ "lll_relation_holds": true,
+ "go_no_go": "2D GLV confirms: min vector ~ sqrt(n), no better lattice reduction available"
+}

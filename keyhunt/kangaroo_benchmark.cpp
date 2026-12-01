@@ -301,14 +301,68 @@ Result solve(Secp256K1 &curve, uint64_t start, uint64_t width,
     return 0;
   };
 
+  // Paired differential step: tame and wild advance together, their slope
+  // denominators (x2 - x1) inverted with ONE field inversion (Montgomery
+  // pair) instead of two. The affine arithmetic (lambda, x3, y3) is
+  // identical to Secp256K1::Add, so the walk states are bit-identical;
+  // only the visit order (tame then wild after both steps) may change
+  // which cross-collision is reported first.
   while (result.steps < cap) {
+    Point *pts[2] = {&tame, &wild};
+    unsigned idx[2];
+    Int dx[2], dy[2], inv[2];
+    bool batched[2] = {false, false};
     for (int kind = 0; kind < 2; ++kind) {
-      Point &point = kind == 0 ? tame : wild;
-      unsigned index = static_cast<unsigned>(point.x.GetInt64() % jump_count);
-      point = curve.Add(point, jump_points[index]);
+      Point &p = *pts[kind];
+      idx[kind] = static_cast<unsigned>(p.x.GetInt64() % jump_count);
+      Point &j = jump_points[idx[kind]];
+      dy[kind].ModSub(&j.y, &p.y);
+      dx[kind].ModSub(&j.x, &p.x);
+      batched[kind] = !dx[kind].IsZero();
+    }
+    if (batched[0] && batched[1]) {
+      // Pair inversion: inv_i = dx_i^-1 computed with one ModInv.
+      Int t;
+      t.ModMulK1(&dx[0], &dx[1]);
+      t.ModInv();
+      inv[0].ModMulK1(&t, &dx[1]);
+      inv[1].ModMulK1(&t, &dx[0]);
+    } else {
+      for (int kind = 0; kind < 2; ++kind) {
+        if (batched[kind]) {
+          inv[kind].Set(&dx[kind]);
+          inv[kind].ModInv();
+        }
+      }
+    }
+    for (int kind = 0; kind < 2; ++kind) {
+      Point &p = *pts[kind];
+      Point &j = jump_points[idx[kind]];
+      if (batched[kind]) {
+        // lambda = dy / dx; x3 = lambda^2 - x1 - x2; y3 = lambda(x1-x3)-y1
+        Int lambda;
+        lambda.ModMulK1(&dy[kind], &inv[kind]);
+        Point r;
+        r.z.SetInt32(1);
+        r.x.ModSquareK1(&lambda);
+        r.x.ModSub(&p.x);
+        r.x.ModSub(&j.x);
+        r.y.ModSub(&p.x, &r.x);
+        r.y.ModMulK1(&lambda);
+        r.y.ModSub(&p.y);
+        p = r;
+      } else {
+        // Degenerate pair (P == jump point or P == -jump point): the
+        // legacy affine Add path handles doubling/infinity.
+        p = curve.Add(p, j);
+      }
       uint64_t &distance = kind == 0 ? tame_dist : wild_dist;
-      distance += jumps[index];
+      distance += jumps[idx[kind]];
       ++result.steps;
+    }
+    for (int kind = 0; kind < 2; ++kind) {
+      Point &point = *pts[kind];
+      uint64_t &distance = kind == 0 ? tame_dist : wild_dist;
       uint64_t found = visit(point, kind, distance);
       if (found != 0) {
         result.found = true; result.scalar = found;

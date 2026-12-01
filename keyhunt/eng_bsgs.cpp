@@ -258,7 +258,7 @@ std::array<unsigned char, 33> invariant_key_from_x(Int &x) {
   return raw;
 }
 
-std::array<unsigned char, 33> invariant_key(Point &p) {
+[[maybe_unused]] std::array<unsigned char, 33> invariant_key(Point &p) {
   if (p.isZero()) return std::array<unsigned char, 33>{};
   return invariant_key_from_x(p.x);
 }
@@ -1218,9 +1218,10 @@ static void init_diff_constants() {
   diff_v3_b4.ModMulK1(&diff_four);
 }
 
-static void differential_step(Int &Xm, Int &Zm, Int &Xp, Int &Zp) {
+static void differential_step_v(Int &Xm, Int &Zm, Int &Xp, Int &Zp,
+                                Int &v, Int &v3_2b, Int &two_v) {
   Int t1;
-  t1.ModMulK1(&diff_v, &Zp);
+  t1.ModMulK1(&v, &Zp);
   Int T;
   T.ModSub(&Xp, &t1);
   Int T2;
@@ -1231,7 +1232,7 @@ static void differential_step(Int &Xm, Int &Zm, Int &Xp, Int &Zp) {
   Int zs;
   zs.ModSquare(&Zp);
   zs.ModMulK1(&Zp);  // Zp^3
-  zs.ModMulK1(&diff_v3_2b, &zs);
+  zs.ModMulK1(&v3_2b, &zs);
   zs.ModAdd(&xs);  // Xp^3 + (v^3+2b) Zp^3
   Int Xn;
   Xn.ModMulK1(&zs, &Zm);
@@ -1244,7 +1245,7 @@ static void differential_step(Int &Xm, Int &Zm, Int &Xp, Int &Zp) {
   Int M2b;
   M2b.ModAdd(&Xp, &Xp);      // 2Xp
   Int M2c;
-  M2c.ModMulK1(&diff_two_v, &Zp);
+  M2c.ModMulK1(&two_v, &Zp);
   M2b.ModAdd(&M2c);          // 2Xp + 2v Zp
   M2.ModMulK1(&M2b);         // T^2 Zm (2Xp + 2v Zp)
   Xn.ModSub(&M1);
@@ -1256,6 +1257,10 @@ static void differential_step(Int &Xm, Int &Zm, Int &Xp, Int &Zp) {
   Zm.Set(&Zp);
   Xp.Set(&Xn);
   Zp.Set(&Zn);
+}
+
+static void differential_step(Int &Xm, Int &Zm, Int &Xp, Int &Zp) {
+  differential_step_v(Xm, Zm, Xp, Zp, diff_v, diff_v3_2b, diff_two_v);
 }
 
 // Batch inversion (Montgomery): values[i] <- values[i]^-1 mod P.
@@ -1595,6 +1600,18 @@ void search_slice(uint64_t local_start, uint64_t local_size,
   Int stride_int(stride);
   Point step = ec_mult(stride_int);
   Point neg_step = curve.Negation(step);
+  // x-only differential constants for the giant walk: the step point is
+  // stride*G (x is negation-invariant), so v = x(step), v^3+2b, 2v.
+  Int step_v(step.x);
+  Int step_v3;
+  step_v3.ModSquare(&step_v);
+  step_v3.ModMulK1(&step_v);           // v^3
+  Int step_v3_2b(step_v3);
+  Int step_two_b;
+  step_two_b.SetInt32(14);             // 2b, b = 7 (secp256k1)
+  step_v3_2b.ModAdd(&step_two_b);      // v^3 + 2b
+  Int step_two_v(step_v);
+  step_two_v.ModAdd(&step_v);          // 2v
 
   std::vector<std::thread> workers;
   workers.reserve(worker_count);
@@ -1633,11 +1650,18 @@ void search_slice(uint64_t local_start, uint64_t local_size,
                          : shared_table[idx].key.data();
       };
 
-      for (uint64_t i = begin; i < end &&
-                              !found.load(std::memory_order_relaxed); ++i) {
+        // Per-row giant handling, shared by the two walk engines: the
+        // affine walk (plain mode needs y parity in the key) and the
+        // x-only projective differential walk (GLV mode, K3 keys are
+        // x-only; giant_x = affine x of the giant).
+        auto process_giant_row = [&](uint64_t i, Int &base_scalar_row,
+                                     Point *giant_pt, Int *giant_x) {
+        (void)base_scalar_row;  // used by exactly one of the two engines
+        (void)giant_pt;
         giant_steps_scheduled.fetch_add(1, std::memory_order_relaxed);
         giant_steps.fetch_add(1, std::memory_order_relaxed);
-        auto query_key = glv_orbit_mode ? invariant_key(giant) : point_key(giant);
+        auto query_key = glv_orbit_mode ? invariant_key_from_x(*giant_x)
+                                        : point_key(*giant_pt);
         auto key_matches = [&](size_t idx) -> bool {
           return idx < row_count &&
                  std::memcmp(row_key(idx), query_key.data(), 33) == 0;
@@ -1708,7 +1732,8 @@ void search_slice(uint64_t local_start, uint64_t local_size,
             }
             if (phase_signature) {
               if (!giant_sig_ready) {
-                giant_sig = phase_signature_of(giant);
+                giant_sig = glv_orbit_mode ? phase_signature_from_x(*giant_x)
+                                           : phase_signature_of(*giant_pt);
                 giant_sig_ready = true;
               }
               Int base_factor;
@@ -1716,7 +1741,7 @@ void search_slice(uint64_t local_start, uint64_t local_size,
                                                base_factor);
               if (route < 0) {
                 signature_anomalies.fetch_add(1, std::memory_order_relaxed);
-                match = check_orbit_candidate(base_scalar, row_scalar,
+                match = check_orbit_candidate(base_scalar_row, row_scalar,
                                               segment_end, candidate,
                                               local_offset);
                 six_branch_done = true;
@@ -1749,12 +1774,12 @@ void search_slice(uint64_t local_start, uint64_t local_size,
                   pair_b.Set(&base_factor);
                   pair_neg_b.Set(&neg_factor);
                 }
-                match = check_factor_pair(base_factor, base_scalar,
+                match = check_factor_pair(base_factor, base_scalar_row,
                                           segment_end, candidate,
                                           local_offset);
               }
             } else {
-              match = check_orbit_candidate(base_scalar, row_scalar,
+              match = check_orbit_candidate(base_scalar_row, row_scalar,
                                             segment_end, candidate,
                                             local_offset);
             }
@@ -1780,7 +1805,7 @@ void search_slice(uint64_t local_start, uint64_t local_size,
             }
             local_offset = local_start + i * m + j;
             if (local_offset < local_start + local_size) {
-              candidate.Set(&base_scalar);
+              candidate.Set(&base_scalar_row);
               candidate.Add(j);
               exact_candidate_checks.fetch_add(1, std::memory_order_relaxed);
               Point check = hit_ec_mult(candidate);
@@ -1817,11 +1842,106 @@ void search_slice(uint64_t local_start, uint64_t local_size,
           }
           ++row_index;
         }
-        giant = add_safe(giant, neg_step);
-        base_scalar.Add(&stride_int);
-        base_scalar.Mod(&curve.order);
-      }
-    });
+        };
+
+        if (!glv_orbit_mode) {
+          // Plain mode: affine walk (unchanged semantics).
+          for (uint64_t i = begin; i < end &&
+                                  !found.load(std::memory_order_relaxed); ++i) {
+            process_giant_row(i, base_scalar, &giant, nullptr);
+            giant = add_safe(giant, neg_step);
+            base_scalar.Add(&stride_int);
+            base_scalar.Mod(&curve.order);
+          }
+        } else {
+          // GLV mode: x-only projective differential walk over giants
+          // (v = x(step); the difference giant_{i-1} = giant_i + step is
+          // the previous giant, so the same Brier-Joye identity as the
+          // baby walk applies). Affine add per giant (with ModInv) is
+          // replaced by ~10 field multiplications plus one batched
+          // inversion per 512-row block. Degenerate positions
+          // (giant = +/- step or infinity) resynchronize via one counted
+          // scalar multiplication; they occur only when the target sits
+          // on the giant grid (target - start == k*stride).
+          const size_t GBLOCK = 512;
+          std::vector<Int> gx(GBLOCK), gz(GBLOCK), gbase(GBLOCK);
+          std::vector<Int> gprefix(GBLOCK), gzinv(GBLOCK);
+          Int Xm, Zm, Xp, Zp;
+          
+          bool chain_ok = !giant.isZero();
+          {
+            Point gprev = add_safe(giant, step);  // giant_{begin-1}
+            Xm.Set(&gprev.x);
+            Zm.SetInt32(1);
+            Xp.Set(&giant.x);
+            Zp.SetInt32(1);
+          }
+          uint64_t i = begin;
+          while (i < end && !found.load(std::memory_order_relaxed)) {
+            size_t count = std::min<size_t>(end - i, GBLOCK);
+            uint64_t i_first = i;
+            for (size_t k = 0; k < count; ++k, ++i) {
+              bool need_resync = !chain_ok || Zp.IsZero();
+              if (!need_resync) {
+                Int tv;
+                tv.ModMulK1(&step_v, &Zp);
+                need_resync = Xp.IsEqual(&tv);
+              }
+              bool row_infinity = false;
+              if (need_resync) {
+                // giant_i = +/- step (T = 0) or infinity: rebuild the
+                // chain state from affine arithmetic. The row itself is
+                // still valid (or an infinity row with a zero key).
+                Point bs_point = ec_mult(base_scalar);
+                Point bs_neg = curve.Negation(bs_point);
+                Point gp = add_safe(search_target, bs_neg);
+                row_infinity = gp.isZero();
+                Point gp_prev = add_safe(gp, step);  // giant_{i-1}
+                Xp.Set(&gp.x);
+                Zp.SetInt32(1);
+                Xm.Set(&gp_prev.x);
+                Zm.SetInt32(1);
+                chain_ok = !row_infinity;
+              }
+              if (row_infinity) {
+                // Infinity row: zero key (matches the old invariant_key
+                // of the infinity point); the chain cannot step from
+                // infinity, so the next row resynchronizes.
+                gx[k].SetInt32(0);
+                gz[k].SetInt32(1);
+              } else {
+                gx[k].Set(&Xp);
+                gz[k].Set(&Zp);
+                differential_step_v(Xm, Zm, Xp, Zp,
+                                    step_v, step_v3_2b, step_two_v);
+              }
+              ec_point_adds.fetch_add(1, std::memory_order_relaxed);
+              gbase[k].Set(&base_scalar);
+              base_scalar.Add(&stride_int);
+              base_scalar.Mod(&curve.order);
+            }
+            // Batched normalization: affine x = X / Z (first-degree
+            // homogeneous coordinates, same as the baby walk).
+            Int acc;
+            acc.SetInt32(1);
+            for (size_t k = 0; k < count; ++k) {
+              gprefix[k].Set(&acc);
+              acc.ModMulK1(&gz[k]);
+            }
+            acc.ModInv();
+            for (size_t k = count; k-- > 0;) {
+              gzinv[k].ModMulK1(&acc, &gprefix[k]);
+              acc.ModMulK1(&gz[k]);
+            }
+            for (size_t k = 0; k < count &&
+                                !found.load(std::memory_order_relaxed); ++k) {
+              Int giant_x;
+              giant_x.ModMulK1(&gx[k], &gzinv[k]);
+              process_giant_row(i_first + k, gbase[k], nullptr, &giant_x);
+            }
+          }
+        }
+      });
   }
   for (auto &worker : workers) worker.join();
   segments_done.fetch_add(1, std::memory_order_relaxed);

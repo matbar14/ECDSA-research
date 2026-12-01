@@ -1,0 +1,25 @@
+{
+ "date": "2026-12-01",
+ "engine": {
+  "glv_1m": {
+   "build_seconds": 0.86203,
+   "search_seconds": 74.9825,
+   "giant_steps_per_second": 2500590.0,
+   "recovery_correct": "true"
+  }
+ },
+ "kangaroo": {
+  "W=2^20": {
+   "solved": "solved: 16/16",
+   "mean_steps": 4108.62,
+   "steps_per_second": 762313.02,
+   "steps_over_sqrt_w": 4.0123
+  },
+  "W=2^22": {
+   "solved": "solved: 12/12",
+   "mean_steps": 5625.33,
+   "steps_per_second": 614606.56,
+   "steps_over_sqrt_w": 2.7467
+  }
+ }
+}
