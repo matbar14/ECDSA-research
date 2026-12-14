@@ -3494,3 +3494,33 @@ PASS. Явно проговорено: jump-логика между eng_bsgs и 
 зависит от точки), но целостность подтверждена независимым прогоном
 всех тестов. Остаточные ~5% константы kangaroo (форма распределения
 прыжков, uniform неоптимален) - полировка, отложена.
+
+## 14.12 (Трек A, eng_bsgs): K1-арифметика, батч атомиков, кэш-блочный Bloom, CBT3-trunc
+
+**Арифметика и contention горячего цикла (`eng_bsgs.cpp`, этап A1).**
+1. В `differential_step_v` три вызова generic Montgomery `ModSquare` (2× `MontgomeryMult` каждый) заменены на `ModSquareK1`; в `invariant_key_from_x` вызов `ModCube` (3× `MontgomeryMult`) заменён на `fast_cube_k1` (`ModSquareK1 + ModMulK1` + редукция `while (>= P) Sub(P)`).
+2. Введена `differential_step_v_t1`: в гигант-цикле `t1 = step_v * Zp` считается 1 раз вместо 3 (совмещено с проверкой `Xp == tv`), `2*Xp + 2*v*Zp = 2*(Xp + t1)` без `ModMulK1(two_v, Zp)`, `Zn = T2Zp * Zm` переиспользует `T2 * Zp` (14 -> 11 полевых умножений на шаг).
+3. Три глобальных `atomic::fetch_add(1)` (`giant_steps_scheduled`, `giant_steps`, `ec_point_adds`) переведены в локальные счётчики с flush раз в блок `GBLOCK = 512` (и перед `found.store(true)`).
+
+**Кэш-блочный Bloom-фильтр и zero-copy `hi64` (этап A2).**
+- 64-битный word-blocked Bloom-фильтр (~16–32 бит/строку: 2 MB на 1M строк, 8 MB на 4M, cap 32 MB; 4 бита в одном 64-битном слове, ~0.2% FP, 0 FN).
+- На промахе (99.8% гигант-шагов) проверяется `cube.bits64[3]` (GLV) или `p.x.bits64[3]` (plain) без `Get32Bytes`, 33-байтного буфера и 20-шагового бинарного поиска.
+- Для `--table-binary` (mmap) фильтр строится лениво в `search_current_target()` только при `est_giants >= rows / 4`, поэтому короткий warm-start `cbt1_cache_timing.py` на 4M CBT1 не деградирует (**0.05 s**, `recovered=True`).
+
+**Формат `CBT3-trunc` (`--binary-format cbt3 --cbt3-bits 48|64`, этап A3).**
+- `format_id = 3`, `h+184 = trunc_bits` (48 или 64), `h+192 = file_base`, строка = `trunc_bytes` старших байт `K3`/`x` (`key[1..trunc_bytes]`) + 3-байтная big-endian позиция (`11 Б/строку` для 64b, `9 Б/строку` для 48b).
+- В `dump_table_binary` строки CBT3 пересортируются по усечённому ключу (корректно и для plain-режима, где `key[0]` = `0x02`/`0x03`). В `load_table_binary` проверяются `trunc_bits`, `row_size`, сортировка по `file_key_bytes`, FNV и sidecar-кеш. В `process_giant_row` для CBT3 отключён `bucket_checked`-пропуск дубликатов, чтобы при коллизии усечённого ключа каждый совпавший кандидат проходил отложенную точную проверку.
+- Добавлен чёрноящичный тест `keyhunt/test_cbt3.py` (7/7 PASS: CBT3-64b/48b GLV, plain, `--partner-table`, mirror-tiling `--giant-stride 2R-1`, reject policy 5 кейсов, sidecar cache hit).
+
+**Парные замеры (1M строк, 16 потоков, `--glv-orbit`).**
+1. Один и тот же RAM-прогон (`size = 200e12`, медиана 3 повторов):
+   - Baseline (до правок): build 0.792 s, search **5.707 s**, **6.57 M/s**;
+   - + A1 (K1 + fused `t1` + батч атомиков): build 0.784 s, search **3.504 s**, **10.70 M/s** (**1.63×**);
+   - + A2 (+ 2 MB blocked Bloom + zero-copy `hi64`): build 0.785 s, search **2.203 s**, **17.03 M/s** (**2.59×**).
+2. Сравнение форматов на 1M строк (16 потоков, 1 сегмент `40e12` = 40M гигант-шагов, warm cache):
+   - `cbt1` (61.99 MB, 65 Б): **21.87 M/s**, search 1.819 s, hits=1/exact=1, `ok=true`;
+   - `cbt2` (34.33 MB, 36 Б): **21.01 M/s**, search 1.904 s, hits=1/exact=1, `ok=true`;
+   - `cbt3-64` (**10.49 MB**, 11 Б, **5.91×** меньше CBT1): **22.00 M/s**, search 1.804 s, hits=1/exact=1, `ok=true`;
+   - `cbt3-48` (**8.58 MB**, 9 Б, **7.22×** меньше CBT1): **21.57 M/s**, search 1.820 s, hits=1/exact=1, `ok=true`.
+
+**Регрессии (13/13 ALL PASS):** `test_cbt3.py` (7/7), `test_diff_walk`, `test_giant_degenerate.py` (5/5), `test_giant_stride.py` (6/6), `test_partner_table.py` (4/4), `test_eng_bsgs.py`, `test_canonical_k3.py` (6/6), `test_lambda_priority.py`, `test_lambda_cover.py`, `test_cover_checkpoint.py`, `test_cbt1_cache.py` (5/5), `test_binary_table.py`, `test_representatives_file.py`, `cbt1_cache_timing.py` (warm 0.05 s).

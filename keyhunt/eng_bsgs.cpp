@@ -140,6 +140,60 @@ std::atomic<bool> found{false};
 std::mutex found_mutex;
 std::vector<BabyRow> shared_table;
 uint64_t shared_baby_rows = 0;
+// Compact 64-bit-word blocked Bloom filter (16-32 bits/row, 1 cache-line read
+// per giant lookup, ~0.2% FP rate, zero false negatives). Keyed on top 64 bits
+// of K3 (GLV mode) or x (plain mode) — matches bytes 1..8 of 33-byte key.
+static std::vector<uint64_t> bloom_words;
+static uint64_t bloom_mask = 0;
+static unsigned bloom_shift = 0;  // 16 for 48-bit CBT3 (only top 48 bits stored), else 0
+
+static inline uint64_t key_hi64_33(const unsigned char *k) {
+  uint64_t v;
+  std::memcpy(&v, k + 1, 8);
+  return __builtin_bswap64(v);
+}
+
+static inline uint64_t key_hi64_cbt3(const unsigned char *k, uint32_t key_bytes) {
+  uint64_t v = 0;
+  for (uint32_t i = 0; i < key_bytes; ++i) v = (v << 8) | k[i];
+  return v;
+}
+
+static inline void bloom_hashes(uint64_t key_val, uint64_t &word_idx,
+                                uint64_t &bit_mask) {
+  uint64_t h1 = (key_val ^ (key_val >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  uint64_t h2 = (h1 ^ (h1 >> 27)) * 0x94d049bb133111ebULL;
+  h1 ^= (h1 >> 31);
+  word_idx = h1 & bloom_mask;
+  bit_mask = (1ULL << (h2 & 63)) |
+             (1ULL << ((h2 >> 6) & 63)) |
+             (1ULL << ((h2 >> 12) & 63)) |
+             (1ULL << ((h2 >> 18) & 63));
+}
+
+static inline bool bloom_may_contain(uint64_t hi64) {
+  if (bloom_words.empty()) return true;
+  uint64_t idx, bits;
+  bloom_hashes(hi64 >> bloom_shift, idx, bits);
+  return (bloom_words[idx] & bits) == bits;
+}
+
+static void build_bloom_from_ram() {
+  bloom_words.clear();
+  bloom_mask = 0;
+  bloom_shift = 0;
+  const size_t n = shared_table.size();
+  if (n < 256) return;
+  size_t words = 1024;
+  while (words * 64 < n * 16 && words < (1ULL << 22)) words <<= 1;
+  bloom_words.assign(words, 0ULL);
+  bloom_mask = words - 1;
+  for (size_t i = 0; i < n; ++i) {
+    uint64_t idx, bits;
+    bloom_hashes(key_hi64_33(shared_table[i].key.data()), idx, bits);
+    bloom_words[idx] |= bits;
+  }
+}
 Int found_scalar;
 Int found_shift;
 Int found_shifted_scalar;
@@ -248,10 +302,16 @@ std::array<unsigned char, 33> point_key(Point &p) {
   return raw;
 }
 
+static inline void fast_cube_k1(Int &out, Int &x) {
+  out.ModSquareK1(&x);
+  out.ModMulK1(&x);
+  while (out.IsGreaterOrEqual(&curve.P)) out.Sub(&curve.P);
+}
+
 std::array<unsigned char, 33> invariant_key_from_x(Int &x) {
   std::array<unsigned char, 33> raw{};
   Int cube;
-  cube.ModCube(&x);
+  fast_cube_k1(cube, x);
   alignas(8) unsigned char cube_bytes[32];
   cube.Get32Bytes(cube_bytes);
   std::memcpy(raw.data() + 1, cube_bytes, 32);
@@ -651,6 +711,7 @@ void finalize_table(size_t raw_count) {
                           std::memory_order_relaxed);
   }
   shared_baby_rows = final_count;
+  build_bloom_from_ram();
 }
 
 // ---------------- CBT1: canonical baby table, binary format v1 -------------
@@ -694,6 +755,8 @@ static constexpr uint32_t CBT2_ROW_SIZE = 36;
 static std::string table_binary_path;       // --table-binary (mmap load)
 static uint32_t file_format_id = 1;
 static uint32_t file_row_size = CBT1_ROW_SIZE;
+static uint32_t file_trunc_bits = 0;        // CBT3 truncated key bits (48 or 64)
+static uint32_t file_key_bytes = 33;        // 33 for CBT1/CBT2; 6 or 8 for CBT3
 static uint64_t file_base = 0;
 static std::string dump_table_binary_path;  // --dump-table-binary (write)
 static const unsigned char *file_rows = nullptr;  // payload base (row 0)
@@ -847,20 +910,27 @@ int load_table_binary(const std::string &path) {
   }
   if (get_u32be(h + 12) != CBT1_HEADER_SIZE) return reject("header_size");
   const uint32_t row_size_hdr = get_u32be(h + 16);
-  if (row_size_hdr != CBT1_ROW_SIZE && row_size_hdr != CBT2_ROW_SIZE)
-    return reject("row_size");
   if (get_u32be(h + 20) != CBT1_CURVE_SECP256K1) return reject("curve_id");
-  if (format_id != 0 && format_id != 1 && format_id != 2) {
+  if (format_id != 0 && format_id != 1 && format_id != 2 && format_id != 3) {
     std::fprintf(stderr,
                  "[E] table binary %s: format_id %u not supported by this build "
-                 "(CBT1/CBT2)\n",
+                 "(CBT1/CBT2/CBT3)\n",
                  path.c_str(), format_id);
     ::munmap(base, size);
     return 2;
   }
-  if (format_id == 2 && row_size_hdr != CBT2_ROW_SIZE) {
-    ::munmap(base, size);
-    return reject("cbt2 row_size");
+  uint32_t trunc_bits_hdr = 0;
+  uint32_t key_bytes_hdr = 33;
+  if (format_id == 0 || format_id == 1) {
+    if (row_size_hdr != CBT1_ROW_SIZE) return reject("row_size");
+  } else if (format_id == 2) {
+    if (row_size_hdr != CBT2_ROW_SIZE) return reject("cbt2 row_size");
+  } else if (format_id == 3) {
+    trunc_bits_hdr = get_u32be(h + 184);
+    if (trunc_bits_hdr != 48 && trunc_bits_hdr != 64)
+      return reject("cbt3 trunc_bits (supported: 48, 64)");
+    key_bytes_hdr = trunc_bits_hdr / 8;
+    if (row_size_hdr != key_bytes_hdr + 3) return reject("cbt3 row_size");
   }
   const uint64_t rows = get_u64be(h + 32);
   const uint64_t stride = get_u64be(h + 40);
@@ -916,7 +986,7 @@ int load_table_binary(const std::string &path) {
       return reject("payload checksum mismatch");
     for (uint64_t i = 1; i < rows; ++i) {
       if (std::memcmp(payload + i * row_size_hdr,
-                      payload + (i - 1) * row_size_hdr, 33) < 0) {
+                      payload + (i - 1) * row_size_hdr, key_bytes_hdr) < 0) {
         std::fprintf(stderr,
                      "[E] table binary %s: keys not sorted ascending at row "
                      "%llu (reject)\n",
@@ -951,6 +1021,8 @@ int load_table_binary(const std::string &path) {
   }
   file_format_id = (format_id == 0 ? 1 : format_id);
   file_row_size = row_size_hdr;
+  file_trunc_bits = trunc_bits_hdr;
+  file_key_bytes = key_bytes_hdr;
   file_base = get_u64be(h + 192);
   table_map.base = static_cast<const unsigned char *>(base);
   table_map.size = size;
@@ -964,9 +1036,14 @@ int load_table_binary(const std::string &path) {
   // madvise is a harmless no-op there.
   ::madvise(const_cast<unsigned char *>(table_map.base), table_map.size,
             MADV_DONTNEED);
+  const char *fmt_name =
+      file_format_id == 3 ? "cbt3" : (file_format_id == 2 ? "cbt2" : "cbt1");
   std::cout << "  table binary file: " << path << " (" << rows
             << " rows, payload " << cbt1_payload_kind_name(payload_kind)
-            << ", format " << (file_format_id == 2 ? "cbt2" : "cbt1")
+            << ", format " << fmt_name
+            << (file_format_id == 3
+                    ? ("-" + std::to_string(file_trunc_bits) + "b")
+                    : std::string())
             << ", " << file_row_size << " B/row)\n"
             << "  table binary validation: "
             << (cache_hit
@@ -988,19 +1065,21 @@ int dump_table_binary(const std::string &path) {
   const size_t rows = shared_table.size();
   const bool is_cbt2 = (binary_format == "cbt2");
   const bool is_cbt3 = (binary_format == "cbt3");
-  if (is_cbt3) {
-    std::fprintf(stderr,
-                 "[E] dump table binary: format cbt3 not implemented yet\n");
-    return 2;
-  }
-  if (binary_format != "cbt1" && !is_cbt2) {
+  if (binary_format != "cbt1" && !is_cbt2 && !is_cbt3) {
     std::fprintf(stderr, "[E] dump table binary: unknown format %s\n",
                  binary_format.c_str());
     return 2;
   }
+  if (is_cbt3 && cbt3_bits != 48 && cbt3_bits != 64) {
+    std::fprintf(stderr,
+                 "[E] dump table binary: CBT3 supports --cbt3-bits 48 or 64 "
+                 "(got %u)\n",
+                 cbt3_bits);
+    return 2;
+  }
   // Payload kind follows the build mode: giant_grid (K3 key + canonical
   // scalar) under --glv-orbit, plain_grid (point key + row scalar) in plain
-  // mode. Both are 33 B key + 32 B scalar, sorted ascending by key.
+  // mode. Both are 33 B key + 32 B scalar in CBT1, sorted ascending by key.
   const uint32_t payload_kind =
       glv_orbit_mode ? CBT1_PAYLOAD_GIANT_GRID : CBT1_PAYLOAD_PLAIN_GRID;
   if (rows == 0 ||
@@ -1011,9 +1090,11 @@ int dump_table_binary(const std::string &path) {
                  rows, shared_scalars.size());
     return 2;
   }
-  const uint32_t row_size = is_cbt2 ? CBT2_ROW_SIZE : CBT1_ROW_SIZE;
-  const uint32_t format_id = is_cbt2 ? 2 : 1;
-  // Determine row head/scalar values for CBT2 contiguity/position.
+  const uint32_t trunc_bytes = is_cbt3 ? (cbt3_bits / 8) : 33;
+  const uint32_t row_size =
+      is_cbt3 ? (trunc_bytes + 3) : (is_cbt2 ? CBT2_ROW_SIZE : CBT1_ROW_SIZE);
+  const uint32_t format_id = is_cbt3 ? 3 : (is_cbt2 ? 2 : 1);
+  // Determine row head/scalar values for CBT2/CBT3 contiguity/position.
   auto row_head = [&](size_t i) -> uint64_t {
     if (glv_orbit_mode) {
       // GLV builds store the row scalar (canonical/head) in shared_scalars.
@@ -1023,7 +1104,7 @@ int dump_table_binary(const std::string &path) {
     return shared_table[i].j;
   };
   uint64_t cbt2_base = 0;
-  if (is_cbt2) {
+  if (is_cbt2 || is_cbt3) {
     // Contiguous heads required: j in [base, base+rows).
     uint64_t mn = UINT64_MAX, mx = 0;
     for (size_t i = 0; i < rows; ++i) {
@@ -1033,8 +1114,9 @@ int dump_table_binary(const std::string &path) {
     }
     if (rows == 0 || mx - mn + 1 != rows) {
       std::fprintf(stderr,
-                   "[E] dump table binary: CBT2 requires contiguous head range; "
+                   "[E] dump table binary: %s requires contiguous head range; "
                    "got min=%llu max=%llu rows=%zu\n",
+                   is_cbt3 ? "CBT3" : "CBT2",
                    static_cast<unsigned long long>(mn),
                    static_cast<unsigned long long>(mx), rows);
       return 2;
@@ -1043,7 +1125,8 @@ int dump_table_binary(const std::string &path) {
     // Position is 3 bytes: reject if range exceeds 24-bit space.
     if ((mx - mn) > 0xFFFFFFULL) {
       std::fprintf(stderr,
-                   "[E] dump table binary: CBT2 position overflow (range %llu > 2^24)\n",
+                   "[E] dump table binary: %s position overflow (range %llu > 2^24)\n",
+                   is_cbt3 ? "CBT3" : "CBT2",
                    static_cast<unsigned long long>(mx - mn));
       return 2;
     }
@@ -1065,35 +1148,69 @@ int dump_table_binary(const std::string &path) {
   put_u64be(h + 56, 0);                 // H unknown for a generic table
   put_u64be(h + 64, 0);                 // window unknown
   put_u32be(h + 72, 1);                 // canonical source rows/head
-  put_u32be(h + 76, format_id);         // format_id: 1=CBT1,2=CBT2
-  put_u64be(h + 192, cbt2_base);        // base for CBT2 positions
-  put_u32be(h + 184, 0);                // trunc_bits (CBT3 only)
+  put_u32be(h + 76, format_id);         // format_id: 1=CBT1,2=CBT2,3=CBT3
+  put_u64be(h + 192, cbt2_base);        // base for CBT2/CBT3 positions
+  put_u32be(h + 184, is_cbt3 ? cbt3_bits : 0);  // trunc_bits (CBT3 only)
   curve.order.Get32Bytes(h + 80);
   curve.P.Get32Bytes(h + 112);
   glv_lambda.Get32Bytes(h + 144);
   put_u64be(h + 176, static_cast<uint64_t>(std::time(nullptr)));
   unsigned char *payload = h + CBT1_HEADER_SIZE;
-  for (size_t i = 0; i < rows; ++i) {
-    unsigned char *row = payload + i * row_size;
-    std::memcpy(row, shared_table[i].key.data(), 33);
-    if (is_cbt2) {
-      uint64_t pos = row_head(i) - cbt2_base;
-      // 3-byte big-endian position
-      row[33] = static_cast<unsigned char>((pos >> 16) & 0xFF);
-      row[34] = static_cast<unsigned char>((pos >> 8) & 0xFF);
-      row[35] = static_cast<unsigned char>(pos & 0xFF);
-    } else if (glv_orbit_mode) {
-      std::memcpy(row + 33, shared_scalars[i].data(), 32);
-    } else {
-      std::memset(row + 33, 0, 24);
-      put_u64be(row + 57, shared_table[i].j);
+  if (is_cbt3) {
+    // CBT3 stores top trunc_bytes of K3 (or x in plain mode) = key[1..trunc_bytes]
+    // plus 3-byte big-endian position. Re-sort by truncated key so plain mode
+    // (where key[0] is 0x02/0x03) is also strictly ascending by truncated key.
+    struct Cbt3Rec {
+      uint64_t tkey;
+      uint32_t pos;
+    };
+    std::vector<Cbt3Rec> recs(rows);
+    for (size_t i = 0; i < rows; ++i) {
+      uint64_t tk = 0;
+      const unsigned char *kp = shared_table[i].key.data() + 1;
+      for (uint32_t b = 0; b < trunc_bytes; ++b) tk = (tk << 8) | kp[b];
+      recs[i].tkey = tk;
+      recs[i].pos = static_cast<uint32_t>(row_head(i) - cbt2_base);
     }
-    if (i > 0 && std::memcmp(row, row - row_size, 33) < 0) {
-      std::fprintf(stderr,
-                   "[E] dump table binary: table not sorted ascending at "
-                   "row %zu\n",
-                   i);
-      return 2;
+    std::sort(recs.begin(), recs.end(), [](const Cbt3Rec &a, const Cbt3Rec &b) {
+      if (a.tkey != b.tkey) return a.tkey < b.tkey;
+      return a.pos < b.pos;
+    });
+    for (size_t i = 0; i < rows; ++i) {
+      unsigned char *row = payload + i * row_size;
+      uint64_t tk = recs[i].tkey;
+      for (uint32_t b = 0; b < trunc_bytes; ++b) {
+        row[trunc_bytes - 1 - b] = static_cast<unsigned char>(tk & 0xFF);
+        tk >>= 8;
+      }
+      uint32_t pos = recs[i].pos;
+      row[trunc_bytes] = static_cast<unsigned char>((pos >> 16) & 0xFF);
+      row[trunc_bytes + 1] = static_cast<unsigned char>((pos >> 8) & 0xFF);
+      row[trunc_bytes + 2] = static_cast<unsigned char>(pos & 0xFF);
+    }
+  } else {
+    for (size_t i = 0; i < rows; ++i) {
+      unsigned char *row = payload + i * row_size;
+      std::memcpy(row, shared_table[i].key.data(), 33);
+      if (is_cbt2) {
+        uint64_t pos = row_head(i) - cbt2_base;
+        // 3-byte big-endian position
+        row[33] = static_cast<unsigned char>((pos >> 16) & 0xFF);
+        row[34] = static_cast<unsigned char>((pos >> 8) & 0xFF);
+        row[35] = static_cast<unsigned char>(pos & 0xFF);
+      } else if (glv_orbit_mode) {
+        std::memcpy(row + 33, shared_scalars[i].data(), 32);
+      } else {
+        std::memset(row + 33, 0, 24);
+        put_u64be(row + 57, shared_table[i].j);
+      }
+      if (i > 0 && std::memcmp(row, row - row_size, 33) < 0) {
+        std::fprintf(stderr,
+                     "[E] dump table binary: table not sorted ascending at "
+                     "row %zu\n",
+                     i);
+        return 2;
+      }
     }
   }
   put_u64be(h + 240, fnv1a_bytes(payload, rows * row_size));
@@ -1125,7 +1242,9 @@ int dump_table_binary(const std::string &path) {
   std::cout << "  dumped table: " << path << " (" << rows << " rows, "
             << buf.size() << " bytes, payload "
             << cbt1_payload_kind_name(payload_kind) << ", format "
-            << (is_cbt2 ? "cbt2" : "cbt1") << ")\n";
+            << (is_cbt3 ? ("cbt3-" + std::to_string(cbt3_bits) + "b")
+                        : (is_cbt2 ? "cbt2" : "cbt1"))
+            << ")\n";
   return 0;
 }
 
@@ -1218,45 +1337,49 @@ static void init_diff_constants() {
   diff_v3_b4.ModMulK1(&diff_four);
 }
 
-static void differential_step_v(Int &Xm, Int &Zm, Int &Xp, Int &Zp,
-                                Int &v, Int &v3_2b, Int &two_v) {
-  Int t1;
-  t1.ModMulK1(&v, &Zp);
+static inline void differential_step_v_t1(Int &Xm, Int &Zm, Int &Xp, Int &Zp,
+                                          Int &t1, Int &v3_2b) {
   Int T;
   T.ModSub(&Xp, &t1);
   Int T2;
-  T2.ModSquare(&T);
+  T2.ModSquareK1(&T);
   Int xs;
-  xs.ModSquare(&Xp);
+  xs.ModSquareK1(&Xp);
   xs.ModMulK1(&Xp);
   Int zs;
-  zs.ModSquare(&Zp);
+  zs.ModSquareK1(&Zp);
   zs.ModMulK1(&Zp);  // Zp^3
   zs.ModMulK1(&v3_2b, &zs);
   zs.ModAdd(&xs);  // Xp^3 + (v^3+2b) Zp^3
   Int Xn;
   Xn.ModMulK1(&zs, &Zm);
   Xn.ModAdd(&Xn);  // 2 zs Zm
+  Int T2Zp;
+  T2Zp.ModMulK1(&T2, &Zp);
   Int M1;
-  M1.ModMulK1(&T2, &Zp);
-  M1.ModMulK1(&Xm);          // T^2 Zp Xm
+  M1.ModMulK1(&T2Zp, &Xm);    // T^2 Zp Xm
+  Int Zn;
+  Zn.ModMulK1(&T2Zp, &Zm);    // T^2 Zp Zm (reuses T2Zp)
   Int M2;
-  M2.ModMulK1(&T2, &Zm);     // T^2 Zm
+  M2.ModMulK1(&T2, &Zm);      // T^2 Zm
   Int M2b;
-  M2b.ModAdd(&Xp, &Xp);      // 2Xp
-  Int M2c;
-  M2c.ModMulK1(&two_v, &Zp);
-  M2b.ModAdd(&M2c);          // 2Xp + 2v Zp
-  M2.ModMulK1(&M2b);         // T^2 Zm (2Xp + 2v Zp)
+  M2b.ModAdd(&Xp, &t1);       // Xp + v Zp
+  M2b.ModAdd(&M2b);           // 2Xp + 2v Zp (reuses t1 = v*Zp)
+  M2.ModMulK1(&M2b);          // T^2 Zm (2Xp + 2v Zp)
   Xn.ModSub(&M1);
   Xn.ModSub(&M2);
-  Int Zn;
-  Zn.ModMulK1(&Zm, &Zp);
-  Zn.ModMulK1(&T2);
   Xm.Set(&Xp);
   Zm.Set(&Zp);
   Xp.Set(&Xn);
   Zp.Set(&Zn);
+}
+
+static void differential_step_v(Int &Xm, Int &Zm, Int &Xp, Int &Zp,
+                                Int &v, Int &v3_2b, Int &two_v) {
+  (void)two_v;
+  Int t1;
+  t1.ModMulK1(&v, &Zp);
+  differential_step_v_t1(Xm, Zm, Xp, Zp, t1, v3_2b);
 }
 
 static void differential_step(Int &Xm, Int &Zm, Int &Xp, Int &Zp) {
@@ -1650,6 +1773,16 @@ void search_slice(uint64_t local_start, uint64_t local_size,
                          : shared_table[idx].key.data();
       };
 
+        uint64_t local_steps = 0;
+        auto flush_local_steps = [&]() {
+          if (local_steps != 0) {
+            giant_steps_scheduled.fetch_add(local_steps,
+                                            std::memory_order_relaxed);
+            giant_steps.fetch_add(local_steps, std::memory_order_relaxed);
+            local_steps = 0;
+          }
+        };
+
         // Per-row giant handling, shared by the two walk engines: the
         // affine walk (plain mode needs y parity in the key) and the
         // x-only projective differential walk (GLV mode, K3 keys are
@@ -1658,18 +1791,32 @@ void search_slice(uint64_t local_start, uint64_t local_size,
                                      Point *giant_pt, Int *giant_x) {
         (void)base_scalar_row;  // used by exactly one of the two engines
         (void)giant_pt;
-        giant_steps_scheduled.fetch_add(1, std::memory_order_relaxed);
-        giant_steps.fetch_add(1, std::memory_order_relaxed);
-        auto query_key = glv_orbit_mode ? invariant_key_from_x(*giant_x)
-                                        : point_key(*giant_pt);
+        ++local_steps;
+        std::array<unsigned char, 33> query_key{};
+        if (glv_orbit_mode) {
+          Int cube;
+          fast_cube_k1(cube, *giant_x);
+          if (!bloom_may_contain(cube.bits64[3])) return;
+          alignas(8) unsigned char cube_bytes[32];
+          cube.Get32Bytes(cube_bytes);
+          std::memcpy(query_key.data() + 1, cube_bytes, 32);
+        } else {
+          uint64_t hi64 = giant_pt->isZero() ? 0ULL : giant_pt->x.bits64[3];
+          if (!bloom_may_contain(hi64)) return;
+          query_key = point_key(*giant_pt);
+        }
+        const bool is_cbt3_file = file_mode && file_format_id == 3;
+        const unsigned char *qptr =
+            is_cbt3_file ? (query_key.data() + 1) : query_key.data();
+        const size_t qlen = is_cbt3_file ? static_cast<size_t>(file_key_bytes) : 33;
         auto key_matches = [&](size_t idx) -> bool {
           return idx < row_count &&
-                 std::memcmp(row_key(idx), query_key.data(), 33) == 0;
+                 std::memcmp(row_key(idx), qptr, qlen) == 0;
         };
         size_t lo = 0, hi = row_count;
         while (lo < hi) {
           size_t mid = lo + (hi - lo) / 2;
-          if (std::memcmp(row_key(mid), query_key.data(), 33) < 0) lo = mid + 1;
+          if (std::memcmp(row_key(mid), qptr, qlen) < 0) lo = mid + 1;
           else hi = mid;
         }
         size_t row_index = lo;
@@ -1690,13 +1837,12 @@ void search_slice(uint64_t local_start, uint64_t local_size,
                !found.load(std::memory_order_relaxed)) {
           if (glv_orbit_mode) {
             invariant_hits.fetch_add(1, std::memory_order_relaxed);
-            if (!phase_signature && bucket_checked) {
-              // Every row of a K3=x^3 bucket lies in one C6 orbit (the roots
-              // of X^3-c over F_p are exactly x, beta*x, beta^2*x), so the
-              // six GLV branches are the same scalar set for every row of
-              // the bucket. The first row's check already covered them.
-              // In non-GLV mode rows give distinct candidates (base + j),
-              // so no dedup is applied there.
+            if (!phase_signature && bucket_checked && !is_cbt3_file) {
+              // Every row of a full-key K3=x^3 bucket lies in one C6 orbit
+              // (the roots of X^3-c over F_p are x, beta*x, beta^2*x), so the
+              // six GLV branches are identical for every row of the bucket.
+              // For CBT3 truncated keys, different orbits may share a prefix,
+              // so every matching row must go through deferred verification.
               orbit_duplicate_rows.fetch_add(1, std::memory_order_relaxed);
               ++row_index;
               continue;
@@ -1715,12 +1861,15 @@ void search_slice(uint64_t local_start, uint64_t local_size,
             }
             Int row_scalar;
             if (file_mode) {
-              if (file_format_id == 2) {
-                // CBT2: reconstruct scalar from base + 3-byte position.
+              if (file_format_id == 2 || file_format_id == 3) {
+                // CBT2/CBT3: reconstruct scalar from base + 3-byte position.
+                const size_t pos_off =
+                    file_format_id == 3 ? static_cast<size_t>(file_key_bytes) : 33;
+                const unsigned char *rp = file_rows + row_index * file_row_size;
                 uint64_t pos =
-                  ((uint64_t)file_rows[row_index * file_row_size + 33] << 16) |
-                  ((uint64_t)file_rows[row_index * file_row_size + 34] << 8) |
-                  ((uint64_t)file_rows[row_index * file_row_size + 35]);
+                  ((uint64_t)rp[pos_off] << 16) |
+                  ((uint64_t)rp[pos_off + 1] << 8) |
+                  ((uint64_t)rp[pos_off + 2]);
                 row_scalar.SetInt64(file_base + pos);
               } else {
                 // CBT1: scalar at offset 33 within 65-byte row.
@@ -1789,12 +1938,15 @@ void search_slice(uint64_t local_start, uint64_t local_size,
             // stores j as base + 3-byte position at bytes 33..35.
             uint64_t j;
             if (file_mode) {
-              if (file_format_id == 2) {
-                // CBT2: 3-byte big-endian position at offset 33.
+              if (file_format_id == 2 || file_format_id == 3) {
+                // CBT2/CBT3: 3-byte big-endian position after key bytes.
+                const size_t pos_off =
+                    file_format_id == 3 ? static_cast<size_t>(file_key_bytes) : 33;
+                const unsigned char *rp = file_rows + row_index * file_row_size;
                 uint64_t pos =
-                  ((uint64_t)file_rows[row_index * file_row_size + 33] << 16) |
-                  ((uint64_t)file_rows[row_index * file_row_size + 34] << 8) |
-                  ((uint64_t)file_rows[row_index * file_row_size + 35]);
+                  ((uint64_t)rp[pos_off] << 16) |
+                  ((uint64_t)rp[pos_off + 1] << 8) |
+                  ((uint64_t)rp[pos_off + 2]);
                 j = file_base + pos;
               } else {
                 // CBT1: j zero-extended in 32-byte scalar, low 8 bytes at offset 57.
@@ -1822,6 +1974,7 @@ void search_slice(uint64_t local_start, uint64_t local_size,
             }
           }
           if (match) {
+            flush_local_steps();
             std::lock_guard<std::mutex> lock(found_mutex);
             if (!found.load()) {
               found_scalar.Set(&candidate);
@@ -1849,16 +2002,18 @@ void search_slice(uint64_t local_start, uint64_t local_size,
           for (uint64_t i = begin; i < end &&
                                   !found.load(std::memory_order_relaxed); ++i) {
             process_giant_row(i, base_scalar, &giant, nullptr);
+            if (local_steps >= 512) flush_local_steps();
             giant = add_safe(giant, neg_step);
             base_scalar.Add(&stride_int);
             base_scalar.Mod(&curve.order);
           }
+          flush_local_steps();
         } else {
           // GLV mode: x-only projective differential walk over giants
           // (v = x(step); the difference giant_{i-1} = giant_i + step is
           // the previous giant, so the same Brier-Joye identity as the
           // baby walk applies). Affine add per giant (with ModInv) is
-          // replaced by ~10 field multiplications plus one batched
+          // replaced by ~11 field multiplications plus one batched
           // inversion per 512-row block. Degenerate positions
           // (giant = +/- step or infinity) resynchronize via one counted
           // scalar multiplication; they occur only when the target sits
@@ -1881,9 +2036,9 @@ void search_slice(uint64_t local_start, uint64_t local_size,
             size_t count = std::min<size_t>(end - i, GBLOCK);
             uint64_t i_first = i;
             for (size_t k = 0; k < count; ++k, ++i) {
+              Int tv;
               bool need_resync = !chain_ok || Zp.IsZero();
               if (!need_resync) {
-                Int tv;
                 tv.ModMulK1(&step_v, &Zp);
                 need_resync = Xp.IsEqual(&tv);
               }
@@ -1901,6 +2056,7 @@ void search_slice(uint64_t local_start, uint64_t local_size,
                 Zp.SetInt32(1);
                 Xm.Set(&gp_prev.x);
                 Zm.SetInt32(1);
+                tv.Set(&step_v);
                 chain_ok = !row_infinity;
               }
               if (row_infinity) {
@@ -1912,14 +2068,13 @@ void search_slice(uint64_t local_start, uint64_t local_size,
               } else {
                 gx[k].Set(&Xp);
                 gz[k].Set(&Zp);
-                differential_step_v(Xm, Zm, Xp, Zp,
-                                    step_v, step_v3_2b, step_two_v);
+                differential_step_v_t1(Xm, Zm, Xp, Zp, tv, step_v3_2b);
               }
-              ec_point_adds.fetch_add(1, std::memory_order_relaxed);
               gbase[k].Set(&base_scalar);
               base_scalar.Add(&stride_int);
               base_scalar.Mod(&curve.order);
             }
+            ec_point_adds.fetch_add(count, std::memory_order_relaxed);
             // Batched normalization: affine x = X / Z (first-degree
             // homogeneous coordinates, same as the baby walk).
             Int acc;
@@ -1939,7 +2094,9 @@ void search_slice(uint64_t local_start, uint64_t local_size,
               giant_x.ModMulK1(&gx[k], &gzinv[k]);
               process_giant_row(i_first + k, gbase[k], nullptr, &giant_x);
             }
+            flush_local_steps();
           }
+          flush_local_steps();
         }
       });
   }
@@ -1971,7 +2128,33 @@ std::vector<uint64_t> lambda_priority_order(Point &point) {
   return result;
 }
 
+static void maybe_build_bloom_for_mmap() {
+  if (file_rows == nullptr || !bloom_words.empty() || file_row_count < 256)
+    return;
+  uint64_t stride = giant_stride_override ? giant_stride_override : shared_baby_rows;
+  uint64_t est_giants = stride ? (active_range_size / stride) : 0;
+  // Build only when the scan is long enough to amortize touching mmap pages
+  // (keeps short warm-cache runs like cbt1_cache_timing at ~0.06s).
+  if (est_giants < file_row_count / 4) return;
+  const size_t n = static_cast<size_t>(file_row_count);
+  size_t words = 1024;
+  while (words * 64 < n * 16 && words < (1ULL << 22)) words <<= 1;
+  bloom_words.assign(words, 0ULL);
+  bloom_mask = words - 1;
+  bloom_shift = (file_format_id == 3 && file_key_bytes == 6) ? 16 : 0;
+  for (size_t i = 0; i < n; ++i) {
+    const unsigned char *rp = file_rows + i * file_row_size;
+    uint64_t key_val = file_format_id == 3
+        ? key_hi64_cbt3(rp, file_key_bytes)
+        : key_hi64_33(rp);
+    uint64_t idx, bits;
+    bloom_hashes(key_val, idx, bits);
+    bloom_words[idx] |= bits;
+  }
+}
+
 void search_current_target() {
+  maybe_build_bloom_for_mmap();
   uint64_t sector_count = lambda_priority
       ? std::min(lambda_sector_count, active_range_size == 0 ? uint64_t(1) : active_range_size)
       : 0;
@@ -2329,8 +2512,8 @@ void usage(const char *name) {
       "      --resume          resume the --cover plan from --checkpoint-file (fingerprint is verified)\n"
       "      --progress-interval N  print a progress line (steps/s, RSS) every N seconds, 0 = off (default 60)\n"
       "      --lambda-dump     print the exact three Lambda values and exit\n"
-      "      --binary-format F  CBT container format: cbt1 (default), cbt2, cbt3 (skeleton)\n"
-      "      --cbt3-bits N      truncated key bits for cbt3 (default 64)\n"
+      "      --binary-format F  CBT container format: cbt1 (default), cbt2, cbt3\n"
+      "      --cbt3-bits N      truncated key bits for cbt3: 48 or 64 (default 64)\n"
       "  -t, --threads N       worker threads (default 1)\n"
       "  -h, --help            show this help\n", name);
 }
