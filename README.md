@@ -1476,3 +1476,13 @@ python3 experiments/qip_glv_orbit_quantum.py
 python3 experiments/qip_grover_hybrid.py
 python3 experiments/qip_predicate_kappa.py
 ```
+
+## Итоговая сводка движков (ЭТАП 7) и проверка Prior-Art
+
+Полная сводка эволюции метрик от baseline (01.12) до финальных версий движков (`eng_bsgs` и `kangaroo_benchmark`), закрытие многомерности и обзор литературы IACR ePrint вынесены в [docs/STAGE7_AND_PRIOR_ART.md](docs/STAGE7_AND_PRIOR_ART.md) и [docs/LATTICE_NOGO.md](docs/LATTICE_NOGO.md).
+
+Кратко по результатам (16 потоков, `secp256k1`, $j = 0$):
+
+- **`eng_bsgs`** ([keyhunt/eng_bsgs.cpp](keyhunt/eng_bsgs.cpp), 1M строк, `--glv-orbit`): переход на x-only дифференциальный walk (`ModSquareK1`, `fast_cube_k1`, fused `t1`), батчинг атомиков, 2 MB кэш-блочный Bloom-фильтр и формат **`CBT3-trunc`** (48/64 бит) поднял скорость гигант-фазы с **2.5–2.7 M/s → 17.0 M/s (RAM) / 22.0 M/s (mmap)** при сжатии файла таблицы **5.91×–7.22×** (`10.49 MB` / `8.58 MB` против `61.99 MB` в `CBT1`). Все 13 наборов тестов (включая [keyhunt/test_cbt3.py](keyhunt/test_cbt3.py)) — **ALL PASS**; warm-start кеша валидации на 4M CBT1 — **0.05 s**.
+- **`kangaroo_benchmark`** ([keyhunt/kangaroo_benchmark.cpp](keyhunt/kangaroo_benchmark.cpp)): быстрый DP-фильтр (`K3`-DP в GLV: **12.9×**), батч-стадо `--herd 64` (Montgomery batch inversion: **20–29 M/s**, **33×** в GLV), геометрический/степенной jump-set и свободный от циклов метод Galbraith–Pollard–Ruprai dual-wild (`--negation-map`) дают **`2.07–2.19 × sqrt(W)`** на $W = 2^{34}$ (16/16 за **0.235 s**) и **~20×** сокращение wall-time на $W = 2^{28}$ против baseline.
+- **Prior-art (ePrint):** усечённые BSGS-таблицы с отложенной верификацией и сжатие таблиц описаны в **Chatzigiannis–Chalkias–Nikolaenko (ePrint 2021/899)** и **Bernstein–Lange (ePrint 2012/458)**; симметрия $\{P, -P\}$ в BSGS/kangaroo — в **Galbraith–Wang–Zhang (ePrint 2015/605)** и **Galbraith–Pollard–Ruprai (2010/2013)**. Специфический вклад данного репозитория — $C_6$-факторизация на $j = 0$ (`K3 = x^3`, $\Lambda$-тождество), теорема схлопывания энтропии `sig ≡ pair(δ - 2)`, строгая серия закрытых отрицательных гипотез и воспроизводимый бенчмарк-стенд.
