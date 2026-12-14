@@ -39,8 +39,12 @@ keyhunt/cp_*.txt
 table_cbt1_*.cbt1
 keyhunt/fnv1a64_tool
 
-# --- CBT1 validation sidecars ---
+# --- CBT1/CBT2/CBT3 validation sidecars & dumps ---
 *.cbt1.cache
+*.cbt2
+*.cbt2.cache
+*.cbt3
+*.cbt3.cache
 
 # --- equivalence / long-cover checkpoints (рядом с таблицами, keyhunt) ---
 cp_eq_*.txt
